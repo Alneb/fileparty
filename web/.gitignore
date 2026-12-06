@@ -1,0 +1,8 @@
+node_modules
+dist
+.DS_Store
+*.local
+.vite
+
+copyparty-ui-dist.tar.gz
+local-dbg/

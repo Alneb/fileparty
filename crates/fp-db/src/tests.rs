@@ -1,0 +1,542 @@
+use std::time::{Duration, Instant};
+
+use fp_vfs::{Identity, Vfs};
+
+use super::*;
+use crate::query::{Expr, Key, Op, Val};
+
+// ---- query language ----
+
+fn sql(q: &str) -> (String, Vec<rusqlite::types::Value>) {
+    Query::parse(q).unwrap().to_sql()
+}
+
+#[test]
+fn query_precedence_and_implicit_and() {
+    let q = Query::parse("name like \"*a*\" or not size > 1 date >= 2024").unwrap();
+    let Some(Expr::Or(_, right)) = q.expr else {
+        panic!("or must bind loosest")
+    };
+    assert!(matches!(*right, Expr::And(..)), "adjacency is and");
+}
+
+#[test]
+fn query_values() {
+    let q = Query::parse("size >= 1.5").unwrap();
+    assert_eq!(
+        q.expr,
+        Some(Expr::Cmp {
+            key: Key::Size,
+            op: Op::Ge,
+            val: Val::Int(1572864)
+        })
+    );
+    let Some(Expr::Cmp {
+        val: Val::Int(t), ..
+    }) = Query::parse("date > 2024-02-03T04:05Z").unwrap().expr
+    else {
+        panic!()
+    };
+    assert_eq!(t, 1706933100);
+    assert_eq!(
+        Query::parse("date > 2024").unwrap().expr,
+        Some(Expr::Cmp {
+            key: Key::Date,
+            op: Op::Gt,
+            val: Val::Int(1704067200)
+        })
+    );
+    assert!(Query::parse("date > yesterday").is_err());
+    assert!(
+        Query::parse("w = abc").is_err(),
+        "hash prefix needs 16 chars"
+    );
+    // quoted values keep spaces and escaped quotes; keywords inside quotes are values
+    let Some(Expr::Cmp {
+        val: Val::Text(t), ..
+    }) = Query::parse(r#"title = "say \"and\" or not""#)
+        .unwrap()
+        .expr
+    else {
+        panic!()
+    };
+    assert_eq!(t, r#"say "and" or not"#);
+}
+
+#[test]
+fn query_errors_are_reported_not_500() {
+    for bad in [
+        "name",
+        "name =",
+        "( name = a",
+        "name = a )",
+        "drop = 1; --",
+        "\"x",
+        "Name = a",
+    ] {
+        assert!(Query::parse(bad).is_err(), "{bad}");
+    }
+    assert!(Query::parse(&"(".repeat(100)).is_err());
+    assert!(Query::parse("").unwrap().expr.is_none());
+}
+
+#[test]
+fn query_sql_binds_everything() {
+    let (s, p) = sql(r#"name like "*100%_x*" and artist = "O'Brien""#);
+    assert!(!s.contains("O'Brien") && !s.contains("100"), "{s}");
+    assert_eq!(p[0], rusqlite::types::Value::Text(r"%100\%\_x%".into()));
+    assert!(s.contains("t.k = ?3"), "{s}");
+    // `=` with a star is a pattern match (upstream compared against a literal %)
+    let (s, _) = sql("name = foo*");
+    assert!(s.contains("LIKE"), "{s}");
+}
+
+// ---- index + scan + search over a real tree ----
+
+struct Fixture {
+    _d: tempfile::TempDir,
+    root: std::path::PathBuf,
+    vfs: Vfs,
+}
+
+fn fixture() -> Fixture {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("v");
+    let hist = d.path().join("hist");
+    for (p, data) in [
+        ("a.txt", &b"hello"[..]),
+        ("music/song one.mp3", b"not really mp3"),
+        ("music/deep/two.flac", b"0123456789"),
+        ("music/.secret.txt", b"s"),
+        ("sub/shadowed.txt", b"x"),
+        ("priv/p.txt", b"pp"),
+    ] {
+        let f = root.join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, data).unwrap();
+    }
+    std::fs::create_dir_all(d.path().join("other")).unwrap();
+    std::fs::write(d.path().join("other/o.txt"), "o").unwrap();
+    let cfg = format!(
+        "[global]\n  e2ds\n  hist: {h}\n[accounts]\n  al: alpw\n  bo: bopw\n\
+         [/]\n  {r}\n  accs:\n    r: al\n    r.: bo\n  flags:\n    dotsrch\n\
+         [/sub]\n  {o}\n  accs:\n    r: bo\n",
+        h = hist.display(),
+        r = root.display(),
+        o = d.path().join("other").display(),
+    );
+    let cfg = fp_config::Config::from_str("t", &cfg).unwrap();
+    let vfs = Vfs::new(&cfg);
+    Fixture { _d: d, root, vfs }
+}
+
+fn index(f: &Fixture) -> Indexer {
+    let ix = Indexer::start(&f.vfs);
+    assert!(ix.wait_idle(Duration::from_secs(20)), "{:?}", ix.status());
+    ix
+}
+
+fn find(f: &Fixture, user: &str, q: &str) -> Vec<String> {
+    let id = Identity {
+        user: Some(fp_config::UserName::new(user).unwrap()),
+        groups: Default::default(),
+        share: None,
+        scope: None,
+    };
+    let r = search(
+        &f.vfs,
+        &id,
+        &fp_vfs::VPath::parse("").unwrap(),
+        &Query::parse(q).unwrap(),
+        100,
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    r.hits.into_iter().map(|h| h.vpath).collect()
+}
+
+#[test]
+fn scan_and_search_with_permissions() {
+    let f = fixture();
+    let ix = index(&f);
+    let st = ix.status();
+    assert_eq!(st.len(), 2, "{st:?}");
+    assert_eq!(st["/"].files, 5, "shadowed sub/ not indexed in /: {st:?}");
+
+    assert_eq!(find(&f, "al", "name like *.txt"), ["a.txt", "priv/p.txt"]);
+    // bo has `.` on / and reads /sub
+    assert_eq!(
+        find(&f, "bo", "name like *.txt"),
+        ["a.txt", "music/.secret.txt", "priv/p.txt", "sub/o.txt"]
+    );
+    assert_eq!(find(&f, "al", r#"path = "music""#), ["music/song one.mp3"]);
+    assert_eq!(
+        find(&f, "al", r#"path = "music" or path like "music/*""#),
+        ["music/deep/two.flac", "music/song one.mp3"]
+    );
+    assert_eq!(find(&f, "al", "size > 0.00001"), ["music/song one.mp3"]); // > 10.5 bytes
+    assert_eq!(find(&f, "al", "").len(), 4);
+    ix.stop();
+}
+
+#[test]
+fn rescan_is_incremental_and_tracks_totals() {
+    let f = fixture();
+    let ix = index(&f);
+    let db = vol_db_path(f.vfs.volumes().find(|v| v.vpath.is_root()).unwrap());
+    let c = open_ro(&db).unwrap();
+    let info = dir_info(&c, "").unwrap();
+    assert_eq!(info.subdirs["music"], (14 + 10 + 1, 3));
+    assert!(
+        !info.subdirs.contains_key("sub"),
+        "mount point is not this volume's folder"
+    );
+    assert_eq!(root_totals(&c).unwrap(), Some((5 + 14 + 10 + 1 + 2, 5)));
+    let id_before: i64 = c
+        .query_row("SELECT id FROM files WHERE name = 'a.txt'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+
+    // change the tree: delete a folder, modify a file, add one
+    std::fs::remove_dir_all(f.root.join("music/deep")).unwrap();
+    std::fs::write(f.root.join("priv/p.txt"), "longer now").unwrap();
+    std::fs::write(f.root.join("new.txt"), "n").unwrap();
+    ix.rescan_now();
+    assert!(ix.wait_idle(Duration::from_secs(20)));
+
+    let info = dir_info(&c, "").unwrap();
+    assert_eq!(info.subdirs["music"], (15, 2));
+    assert_eq!(info.subdirs["priv"], (10, 1));
+    let n: i64 = c
+        .query_row(
+            "SELECT count(*) FROM dirs WHERE path LIKE 'music/deep%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0, "vanished folder dropped");
+    let id_after: i64 = c
+        .query_row("SELECT id FROM files WHERE name = 'a.txt'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        id_before, id_after,
+        "unchanged rows are kept, not rewritten"
+    );
+    assert_eq!(find(&f, "al", "name = new.txt"), ["new.txt"]);
+    ix.stop();
+}
+
+#[test]
+fn busy_guard_pauses_the_scanner() {
+    let f = fixture();
+    let ix = Indexer::start(&f.vfs);
+    let g = ix.busy();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        ix.status().values().all(|s| s.state != ScanState::Idle),
+        "no volume finishes while an upload is running: {:?}",
+        ix.status()
+    );
+    drop(g);
+    assert!(ix.wait_idle(Duration::from_secs(20)));
+    ix.stop();
+}
+
+#[test]
+fn hist_dirs_never_collide() {
+    let h = std::path::Path::new("/cfg/hist");
+    let a = hist_dir("/w/hdd1/media".as_ref(), None, Some(h));
+    let b = hist_dir("/w/hdd2/media".as_ref(), None, Some(h));
+    assert_ne!(a, b);
+    assert!(
+        a.starts_with(h)
+            && a.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("media-")
+    );
+    assert_eq!(
+        hist_dir("/v".as_ref(), None, None),
+        std::path::Path::new("/v/.hist")
+    );
+    assert_eq!(
+        hist_dir("/v".as_ref(), Some("/x".as_ref()), Some(h)),
+        std::path::Path::new("/x")
+    );
+}
+
+// ---- media tags ----
+
+#[test]
+fn ffprobe_json_is_normalised_like_upstream() {
+    let j = r#"{
+      "streams": [
+        {"codec_type": "video", "codec_name": "mjpeg", "disposition": {"attached_pic": 1}},
+        {"codec_type": "audio", "codec_name": "mp3", "sample_rate": "44100",
+         "channel_layout": "stereo", "bit_rate": "320000", "duration": "201.5",
+         "tags": {"title": "stream title"}}
+      ],
+      "format": {"format_name": "mp3", "duration": "201.534", "bit_rate": "321000",
+        "tags": {"TITLE": "Song", "artist": "A", "TPE1": "B", "track": "03/12",
+                 "album_artist": "Circle", "date": "2001"}}
+    }"#;
+    let t: std::collections::HashMap<_, _> = parse_ffprobe(j, "x.mp3").into_iter().collect();
+    assert_eq!(
+        t["title"],
+        TagValue::Text("Song".into()),
+        "first source wins"
+    );
+    assert_eq!(
+        t["artist"],
+        TagValue::Text("A".into()),
+        "artist preferred over tpe1"
+    );
+    assert_eq!(t[".tn"], TagValue::Int(3));
+    assert_eq!(t["circle"], TagValue::Text("Circle".into()));
+    assert_eq!(
+        t["tdate"],
+        TagValue::Text("2001".into()),
+        "dates stay text (2001-05-02)"
+    );
+    assert_eq!(t[".dur"], TagValue::Real(201.534));
+    assert_eq!(t[".q"], TagValue::Int(321));
+    assert_eq!(t[".aq"], TagValue::Int(320));
+    assert_eq!(t["ac"], TagValue::Text("mp3".into()));
+    assert!(!t.contains_key("vc"), "cover art is not a video stream");
+}
+
+#[test]
+fn ffprobe_video() {
+    let j = r#"{"streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920,
+        "height": 1080, "r_frame_rate": "30000/1001", "pix_fmt": "yuv420p"}],
+        "format": {"format_name": "mov,mp4,m4a", "duration": "10.0"}}"#;
+    let t: std::collections::HashMap<_, _> = parse_ffprobe(j, "x.mp4").into_iter().collect();
+    assert_eq!(t["res"], TagValue::Text("1920x1080".into()));
+    assert_eq!(t[".fps"], TagValue::Real(29.97));
+    assert_eq!(t["fmt"], TagValue::Text("mov".into()));
+}
+
+#[test]
+fn tags_from_a_real_file_when_ffmpeg_is_installed() {
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_err()
+    {
+        eprintln!("ffmpeg missing: skipped");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("v");
+    std::fs::create_dir_all(&root).unwrap();
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:d=1",
+            "-metadata",
+            "artist=Tester",
+            "-metadata",
+            "title=Beep",
+        ])
+        .arg(root.join("beep.ogg"))
+        .status()
+        .unwrap();
+    assert!(st.success());
+    // An MP4 with its index at the end (the mp4 muxer's default) needs a seekable input:
+    // ffprobe reads it through `fd:` now, which must still seek.
+    let aac = |out: &std::path::Path, title: &str| {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=220:d=1",
+                "-c:a",
+                "aac",
+            ])
+            .args(["-metadata", &format!("title={title}")])
+            .arg(out)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    aac(&root.join("tail.m4a"), "Tail");
+    // SECURITY §45: a DASH manifest posing as an mp3, pointing at a media file outside the
+    // volume. ffmpeg detects DASH by content; before §45 ffprobe followed the absolute path and
+    // the outside file's codec and channels became this upload's tags.
+    let outside = d.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    aac(&outside.join("private.m4a"), "Private");
+    std::fs::write(
+        root.join("trap.mp3"),
+        format!(
+            r#"<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT10S" minBufferTime="PT1S">
+ <Period><AdaptationSet mimeType="audio/mp4"><Representation id="a" bandwidth="1000" codecs="mp4a.40.2">
+  <BaseURL>{}</BaseURL>
+ </Representation></AdaptationSet></Period></MPD>
+"#,
+            outside.join("private.m4a").display()
+        ),
+    )
+    .unwrap();
+    let cfg = format!(
+        "[global]\n  e2ds\n  e2ts\n[/]\n  {}\n  accs:\n    r: *\n",
+        root.display()
+    );
+    let vfs = Vfs::new(&fp_config::Config::from_str("t", &cfg).unwrap());
+    let ix = Indexer::start(&vfs);
+    assert!(ix.wait_idle(Duration::from_secs(30)));
+    let r = search(
+        &vfs,
+        &Identity::ANONYMOUS,
+        &fp_vfs::VPath::parse("").unwrap(),
+        &Query::parse("artist = tester and .dur > 0.5").unwrap(),
+        10,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(r.hits.len(), 1, "{:?}", ix.status());
+    assert_eq!(r.hits[0].tags["title"], TagValue::Text("Beep".into()));
+    assert!(
+        r.tag_order
+            .starts_with(&["artist".to_string(), "title".to_string()]),
+        "{:?}",
+        r.tag_order
+    );
+    let aac_files = search(
+        &vfs,
+        &Identity::ANONYMOUS,
+        &fp_vfs::VPath::parse("").unwrap(),
+        &Query::parse("ac = aac").unwrap(),
+        10,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap()
+    .hits
+    .into_iter()
+    .map(|h| h.vpath)
+    .collect::<Vec<_>>();
+    assert_eq!(
+        aac_files,
+        ["tail.m4a"],
+        "the tail-index mp4 is read; the manifest gets nothing from outside the volume"
+    );
+    ix.stop();
+}
+
+// ---- lazy content hashing ----
+
+/// A stand-in for the up2k wark: the length read and a checksum of the bytes.
+fn fake_hash(r: &mut dyn std::io::Read, size: u64) -> std::io::Result<String> {
+    let mut v = Vec::new();
+    r.read_to_end(&mut v)?;
+    if v.len() as u64 != size {
+        return Err(std::io::Error::other("size changed"));
+    }
+    Ok(format!(
+        "h{size}-{}",
+        v.iter().map(|&b| b as u64).sum::<u64>()
+    ))
+}
+
+#[test]
+fn contents_are_hashed_lazily_except_nohash() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("v");
+    std::fs::create_dir_all(root.join("film")).unwrap();
+    std::fs::write(root.join("a.txt"), "ab").unwrap();
+    std::fs::write(root.join("film/big.mkv"), "zzz").unwrap();
+    std::fs::write(root.join("empty"), "").unwrap();
+    let cfg = format!(
+        "[global]\n  e2ds\n  hist: {h}\n[/]\n  {r}\n  accs:\n    r: *\n  flags:\n    nohash: \\.mkv$\n",
+        h = d.path().join("hist").display(),
+        r = root.display(),
+    );
+    let cfg = fp_config::Config::from_str("t", &cfg).unwrap();
+    let vfs = Vfs::new(&cfg);
+    let ix = Indexer::start_with(&vfs, Some(fake_hash));
+    assert!(ix.wait_idle(Duration::from_secs(20)), "{:?}", ix.status());
+    let c = open_ro(&vol_db_path(vfs.volumes().next().unwrap())).unwrap();
+    let hash = |name: &str| -> Option<String> {
+        c.query_row("SELECT hash FROM files WHERE name = ?1", [name], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(hash("a.txt").as_deref(), Some("h2-195"));
+    assert_eq!(hash("big.mkv"), None, "nohash: never read");
+    assert_eq!(hash("empty"), None, "nothing to hash");
+    assert_eq!(
+        ix.status()["/"].unhashed,
+        0,
+        "nohash files are not work left"
+    );
+
+    // a changed file loses nothing it should not: the scan updates the row, the hasher redoes it
+    std::fs::write(root.join("a.txt"), "abc").unwrap();
+    let t = std::time::SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("a.txt"))
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+    ix.rescan_now();
+    assert!(ix.wait_idle(Duration::from_secs(20)));
+    assert_eq!(hash("a.txt").as_deref(), Some("h3-294"));
+    ix.stop();
+}
+
+#[test]
+fn concurrent_opens_migrate_once() {
+    // the indexer and the upload registry open a fresh index at the same moment at startup;
+    // both used to run the same ALTER ("duplicate column name: poke")
+    for round in 0..20 {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("i.db");
+        let ts: Vec<_> = (0..4)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || open_rw(&p).map(|_| ()))
+            })
+            .collect();
+        for t in ts {
+            t.join()
+                .unwrap()
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn databases_are_created_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("fileparty-index.db");
+    let c = open_rw(&path).unwrap();
+    // a write, so the WAL and its index exist too
+    c.execute_batch("CREATE TABLE IF NOT EXISTS t (x); INSERT INTO t VALUES (1);")
+        .unwrap();
+    for f in [
+        "fileparty-index.db",
+        "fileparty-index.db-wal",
+        "fileparty-index.db-shm",
+    ] {
+        let mode = std::fs::metadata(d.path().join(f))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{f}: {mode:o}");
+    }
+}
