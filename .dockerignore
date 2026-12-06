@@ -1,0 +1,8 @@
+target
+local
+.git
+docs/memory
+**/node_modules
+web/dist
+ui/dist
+*.tar.gz
