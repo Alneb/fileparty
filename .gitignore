@@ -1,0 +1,17 @@
+/target
+/target-*
+/local
+node_modules
+/ui/dist
+*.local
+.vite
+.DS_Store
+__pycache__/
+*.pyc
+
+# editor / tooling state (never belongs in the repo)
+/.idea
+/.vscode
+/.mcp.json
+/.claude
+*.swp

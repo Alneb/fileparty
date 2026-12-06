@@ -1,0 +1,107 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "1.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+rust-version = "1.99"
+
+# Versions pinned once here; crates opt in with `foo.workspace = true`.
+[workspace.dependencies]
+tokio = { version = "1.54", features = ["full"] }
+axum = "0.8.9"
+hyper = "1.12"
+hyper-util = { version = "0.1.21", features = ["server-auto", "server-graceful", "tokio", "service"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+argon2 = "0.5"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arc-swap = "1.9"
+dashmap = "6"
+quick-xml = "0.42"
+cap-std = "4"
+bitflags = "2"
+ipnet = "2"
+subtle = "2"
+regex = "1"
+rand = "0.9"
+infer = { version = "0.19", default-features = false }
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+tempfile = "3"
+# Property tests (dev only): the parser fuzz pass of audit §2 (docs/AUDIT-2026-11.md).
+# No `fork`/`timeout` features: cases run in-process, inside the gate's memory cap.
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
+percent-encoding = "2"
+mime_guess = "2"
+httpdate = "1"
+# UTC-only date handling (chrono is unmaintained, RUSTSEC-2026-0543); no tz database needed.
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "compression-br", "compression-zstd"] }
+mimalloc = { version = "0.1", default-features = false }
+http-body-util = "0.1"
+multer = "3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tar = "0.4"
+# tar.bz2 / tar.xz downloads (pure Rust)
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.23", default-features = false, features = ["std", "encoder", "xz"] }
+crc32fast = "1"
+flate2 = "1"
+rustix = { version = "1", features = ["process", "thread", "fs", "event", "param"] }
+landlock = "0.4.7"
+libc = "0.2"
+ioprio = "0.2"
+wait-timeout = "0.2"
+rust-embed = { version = "8.14", features = ["include-exclude"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+# `#[cfg(kani)]` proof harnesses (docs/KANI.md); without this every one is an unexpected cfg
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Full debuginfo made `cargo test --workspace` link ~20 test binaries at several GB each;
+# systemd-oomd then killed the whole terminal tab (twice on 2026-11-20). Line tables keep
+# backtraces with file:line at a fraction of the memory.
+# Release: whole-program optimisation. Fat LTO lets the compiler inline across crates (the
+# HTTP stack, SQLite glue and the hashers are separate crates); fewer codegen units optimise
+# better. Costs build time in CI, never runtime. Unwinding stays (a panicking request must not
+# take the server down).
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[profile.dev]
+debug = "line-tables-only"
+
+# argon2 is unusably slow unoptimised (tests hash passwords).
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+# up2k hashes every chunk (SHA-512); tests move megabytes.
+[profile.dev.package.sha2]
+opt-level = 3
+# Thumbnails decode and resize megapixels (tests and the dev server).
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.fast_image_resize]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3
+[profile.dev.package.libwebp-sys]
+opt-level = 3
