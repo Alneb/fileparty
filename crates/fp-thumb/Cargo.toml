@@ -1,0 +1,37 @@
+[package]
+name = "fp-thumb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fp-sandbox = { path = "../fp-sandbox" }
+fp-config = { path = "../fp-config" }
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+base64.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+rustix.workspace = true
+wait-timeout.workspace = true
+zip.workspace = true
+tempfile.workspace = true
+# Pure-Rust decoders run in-process; everything else runs in a sandboxed child.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "qoi", "pnm", "hdr"] }
+jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts"] }
+fast_image_resize = { version = "6", features = ["image"] }
+# Lossy WebP needs libwebp (only ever fed pixels we decoded ourselves).
+webp = { version = "0.3", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+rawler = "0.8.0"
+
+[dev-dependencies]
+tempfile.workspace = true
