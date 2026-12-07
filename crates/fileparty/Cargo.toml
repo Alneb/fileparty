@@ -1,0 +1,29 @@
+[package]
+name = "fileparty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mimalloc.workspace = true
+fp-http = { path = "../fp-http" }
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+fp-log = { path = "../fp-log" }
+fp-config = { path = "../fp-config" }
+fp-auth = { path = "../fp-auth" }
+fp-db = { path = "../fp-db" }
+fp-up2k = { path = "../fp-up2k" }
+fp-thumb = { path = "../fp-thumb" }
+fp-wopi = { path = "../fp-wopi" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
