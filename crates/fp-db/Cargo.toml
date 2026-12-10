@@ -1,0 +1,31 @@
+[package]
+name = "fp-db"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fp-config = { path = "../fp-config" }
+fp-vfs = { path = "../fp-vfs" }
+fp-sandbox = { path = "../fp-sandbox" }
+rusqlite = { workspace = true, features = ["hooks"] }
+thiserror.workspace = true
+tracing.workspace = true
+fp-log = { path = "../fp-log" }
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+cap-std.workspace = true
+mime_guess.workspace = true
+rustix.workspace = true
+thread-priority = "3"
+libc.workspace = true
+ioprio.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

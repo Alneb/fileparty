@@ -1,0 +1,32 @@
+# Kani proofs (docs/KANI.md): bounded model checking of the small security-critical functions
+# (path normalisation, the up2k chunk arithmetic). Needs several GB of RAM: CI only, never the
+# development laptop. It runs on its own, in parallel with ci.yml, and NEVER gates the release or
+# the image — release.yml and image.yml key off ci.yml alone, so a slow proof never holds up a
+# publish (the user, 2026-12-05: "they should be separate actions"). A proof is a signal; make it
+# a required check in branch protection if a red proof should block merges.
+name: proofs
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kani:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: system packages (OpenSSL headers for fp-up2k's build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: proofs (fp-config, fp-up2k)
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: -p fp-config -p fp-up2k
