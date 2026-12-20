@@ -1,0 +1,4 @@
+# Cap parallel rustc jobs: on the 13 GiB dev box a full-parallelism (16-job) clippy + test run
+# OOM-killed a session (2026-12-04, session-010). Override per run with CARGO_BUILD_JOBS=N.
+[build]
+jobs = 4

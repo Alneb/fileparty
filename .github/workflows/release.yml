@@ -1,0 +1,178 @@
+# Release: cut a versioned release automatically once the `ci` gate passes on main. The single
+# source of truth is the workspace version in Cargo.toml ([workspace.package] version); bump it and
+# merge, and this builds the executables + container image and publishes a GitHub Release for
+# v<version>. It fires only when no release for that version exists yet, so an ordinary main push
+# that didn't change the version is a no-op.
+#
+# It keys off ci.yml (the gate: tests, clippy, build) — NOT the Kani proofs, which run separately
+# in proofs.yml and never hold up a publish (the user, 2026-12-05: "they should be separate
+# actions"). The binaries and the image are two independent jobs: each depends only on `check`, so
+# neither waits on the other. (The per-commit :latest / :sha-<rev> image is still image.yml's job;
+# this adds the immutable :v<version> tag.)
+name: release
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # Decide whether to release and at which version. Cheap: no toolchain, just reads Cargo.toml.
+  check:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      fire: ${{ steps.c.outputs.fire }}
+      version: ${{ steps.c.outputs.version }}
+      sha: ${{ steps.c.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: resolve version
+        id: c
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[workspace\.package\]/ { f=1; next }
+            /^\[/ { f=0 }
+            f && /^version[[:space:]]*=/ { gsub(/[" ]/,""); split($0,a,"="); print a[2]; exit }
+          ' Cargo.toml)
+          [ -n "$version" ] || { echo "could not read [workspace.package] version"; exit 1; }
+          sha=$(git rev-parse HEAD)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "v$version already released — nothing to do"
+            echo "fire=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "will release v$version at $sha"
+            echo "fire=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The executables + the GitHub Release. Independent of the image job.
+  binaries:
+    needs: check
+    if: needs.check.outputs.fire == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write          # create the tag + release
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: system packages (OpenSSL for the gnu build; web UI needs none)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # The binary embeds web/dist, so build the web UI before either Rust build.
+      - name: web UI (embedded in the binary)
+        run: cd web && npm ci && npm run build && test -f dist/index.html
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build x86_64-unknown-linux-gnu
+        env:
+          FILEPARTY_REV: ${{ needs.check.outputs.sha }}
+        run: cargo build --release --locked -p fileparty --target x86_64-unknown-linux-gnu
+
+      # Static musl build on rust:1-alpine, whose native target IS x86_64-unknown-linux-musl
+      # (current rust, no cross toolchain). build-base gives the C compiler rusqlite's bundled
+      # SQLite needs; openssl-dev + openssl-libs-static + OPENSSL_STATIC static-link OpenSSL
+      # (openssl crate 0.10). web/dist is already in the tree from the step above (embedded).
+      - name: build x86_64-unknown-linux-musl (static)
+        run: |
+          docker run --rm -v "$PWD":/src -w /src \
+            -e FILEPARTY_REV='${{ needs.check.outputs.sha }}' \
+            -e OPENSSL_STATIC=1 \
+            docker.io/library/rust:1-alpine \
+            sh -c 'apk add --no-cache build-base openssl-dev openssl-libs-static pkgconfig \
+              && cargo build --release --locked -p fileparty --target x86_64-unknown-linux-musl'
+
+      - name: package tarballs + checksums
+        run: |
+          set -euo pipefail
+          v='${{ needs.check.outputs.version }}'
+          mkdir -p dist
+          for triple in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            stage="fileparty-$v-$triple"
+            rm -rf "$stage" && mkdir "$stage"
+            cp "target/$triple/release/fileparty" "$stage/"
+            cp README.md LICENSE NOTICE "$stage/"
+            tar -czf "dist/$stage.tar.gz" "$stage"
+          done
+          ( cd dist && sha256sum *.tar.gz > SHA256SUMS )
+          ls -l dist
+
+      - name: create release v${{ needs.check.outputs.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ needs.check.outputs.version }}" \
+            --target "${{ needs.check.outputs.sha }}" \
+            --title "fileparty v${{ needs.check.outputs.version }}" \
+            --generate-notes \
+            dist/*.tar.gz dist/SHA256SUMS
+
+  # The versioned container image. Independent of the binaries job.
+  image:
+    needs: check
+    if: needs.check.outputs.fire == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: tags
+        id: t
+        run: |
+          img=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/fileparty
+          echo "tags=$img:v${{ needs.check.outputs.version }},$img:latest" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.t.outputs.tags }}
+          build-args: |
+            FILEPARTY_REV=${{ needs.check.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.sha }}
+            org.opencontainers.image.version=v${{ needs.check.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
