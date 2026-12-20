@@ -1,0 +1,22 @@
+[package]
+name = "fp-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Running ffmpeg / ffprobe / pdftoppm on untrusted files: shared by the thumbnailer and the
+# indexer so both get the same confinement (docs/SECURITY.md §45).
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+rustix.workspace = true
+wait-timeout.workspace = true
+landlock.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

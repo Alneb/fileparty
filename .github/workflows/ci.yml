@@ -1,0 +1,61 @@
+# CI: what docs/scripts/gate.sh checks locally (JS unit tests, clippy -D warnings, workspace
+# tests), without the local memory cap. The web UI is built first: the binary embeds web/dist.
+# The browser smoke tests (web/test/ui-smoke.mjs) need a running server and Chromium: local only.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: system packages (OpenSSL for SHA-512; ffmpeg + poppler so media tests run)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev ffmpeg poppler-utils bubblewrap
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            ui/package-lock.json
+
+      - name: web UI (embedded in the binary)
+        run: cd web && npm ci && npm run build
+
+      - name: ui (stock-copyparty SPA) builds
+        run: cd ui && npm ci && npm run build
+
+      - name: JS unit tests (web/test, ui/test; no browser)
+        run: |
+          set -e
+          for t in web/test/*-test.mjs ui/test/*-test.mjs; do
+            if grep -qE 'playwright|installShims' "$t"; then continue; fi
+            echo "== $t"; node "$t"
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: rustfmt (formatting is enforced)
+        run: cargo fmt --all --check
+
+      - name: clippy (warnings are errors)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: tests
+        run: cargo test --workspace --locked

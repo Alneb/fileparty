@@ -1,0 +1,19 @@
+[package]
+name = "fp-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# local time for the log (the system zone from /etc/localtime + /usr/share/zoneinfo)
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
+flate2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
