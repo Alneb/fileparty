@@ -1,0 +1,13 @@
+fileparty is licensed under the GNU Affero General Public License, version 3 or (at your
+option) any later version (LICENSE).
+
+fileparty is an independent implementation of the HTTP API, the config format and the upload
+protocol of copyparty (https://github.com/9001/copyparty), which it was developed and tested
+against. It contains no copyparty source code and does not ship copyparty's web interface. Where
+it follows copyparty's algorithms and formats (the up2k upload protocol and its file identifiers,
+the config language), the attribution is kept under copyparty's MIT licence:
+  Copyright (c) 2019 ed <oss@ocv.me>
+
+Third-party Rust and npm dependencies keep their own licences (Cargo.lock, package-lock.json);
+all are permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, bzip2, CDLA-Permissive-2.0) except
+rawler (LGPL-2.1), which is used under the GPL as its section 3 allows (compatible with AGPLv3).

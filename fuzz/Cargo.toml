@@ -1,0 +1,36 @@
+# Coverage-guided fuzzing (audit §2 parser fuzz pass, stage 2). Its own workspace, so the main
+# build and the gate never compile it; it needs nightly and cargo-fuzz:
+#   bash docs/scripts/fuzz.sh <target> [seconds]      (memory-capped, like the gate)
+[package]
+name = "fp-fuzz"
+version = "0.0.0"
+publish = false
+license = "AGPL-3.0-or-later"
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+fp-db = { path = "../crates/fp-db" }
+fp-config = { path = "../crates/fp-config" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+tempfile = "3"
+
+[[bin]]
+name = "query"
+path = "fuzz_targets/query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
