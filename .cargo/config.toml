@@ -1,0 +1,4 @@
+# Cap parallel rustc jobs: at full parallelism, clippy and the tests need more than 13 GB of
+# memory. Override per run with CARGO_BUILD_JOBS=N.
+[build]
+jobs = 4
