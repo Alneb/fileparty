@@ -1,0 +1,27 @@
+[package]
+name = "fp-fetch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fp-sandbox = { path = "../fp-sandbox" }
+base64.workspace = true
+ipnet.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls", "cookies", "json"] }
+
+[dev-dependencies]
+tempfile.workspace = true
