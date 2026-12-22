@@ -1,0 +1,28 @@
+# Kani proofs: the upload arithmetic, checked for every input. They run beside ci.yml and do not
+# hold up a release.
+name: proofs
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kani:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: system packages (OpenSSL headers for fp-up2k's build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: proofs (fp-up2k)
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: -p fp-up2k
