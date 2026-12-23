@@ -1,0 +1,20 @@
+[package]
+name = "fp-vfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fp-config = { path = "../fp-config" }
+cap-std.workspace = true
+rustix.workspace = true
+rand.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
